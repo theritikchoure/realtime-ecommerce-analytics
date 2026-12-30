@@ -39,6 +39,7 @@ spark = (
     SparkSession.builder
     .appName("shopstream-orders")
     .config("spark.sql.session.timeZone", "UTC")
+    .config("spark.local.dir", "./.spark-local")
     .getOrCreate()
 )
 
@@ -86,12 +87,19 @@ orders_with_timestamp = (
         "event_ts",
         to_timestamp(col("event_time"))
     )
+    .filter(col("event_ts").isNotNull())
+)
+
+# remove duplicate events
+deduplicated_orders = (
+    orders_with_timestamp
+    .withWatermark("event_ts", "10 minutes")
+    .dropDuplicatesWithinWatermark(['event_id'])
 )
 
 # calculate order count and revenue per 5-minute window
 order_metrics = (
-    orders_with_timestamp
-    .withWatermark("event_ts", "10 minutes")
+    deduplicated_orders
     .groupBy(
         window(col("event_ts"), "5 minutes")
     )
@@ -102,28 +110,23 @@ order_metrics = (
         ).alias("total_revenue")
     )
     .select(
-        col("window.start").alias("window_start"),
-        col("window.end").alias("window_end"),
+        col("window.start").cast("long").alias("window_start_epoch"),
+        col("window.end").cast("long").alias("window_end_epoch"),
         col("order_count"),
         col("total_revenue")
     )
 )
 
+
 def write_metrics_to_postgres(batch_df, batch_id):
 
-    row_count = batch_df.count()
-
-    print(f"[METRICS] Batch {batch_id}: {row_count} rows")
-
-    if row_count == 0:
+    if batch_df.isEmpty():
         return
-
-    batch_df.show(truncate=False)
 
     rows = [
         (
-            row.window_start,
-            row.window_end,
+            row.window_start_epoch,
+            row.window_end_epoch,
             row.order_count,
             row.total_revenue
         )
@@ -156,37 +159,100 @@ def write_metrics_to_postgres(batch_df, batch_id):
                         order_count = EXCLUDED.order_count,
                         total_revenue = EXCLUDED.total_revenue;
                     """,
-                    rows
+                    rows,
+                    template="""
+                    (
+                        to_timestamp(%s),
+                        to_timestamp(%s),
+                        %s,
+                        %s
+                    )
+                    """
                 )
 
-        print(f"[METRICS] Batch {batch_id} saved successfully.")
+                print(f"Metrics batch {batch_id} saved.")
 
     finally:
         conn.close()
 
+
 # 5. Write each micro-batch to PostgreSQL
 def write_to_postgres(batch_df, batch_id):
 
-    if batch_df.isEmpty():
+    rows = [
+        (
+            row.event_id,
+            row.event_type,
+            row.event_time,
+            row.order_id,
+            row.customer_id,
+            row.product_id,
+            row.quantity,
+            row.unit_price,
+            row.total_amount,
+            row.currency
+        )
+        for row in batch_df.collect()
+    ]
+
+    if not rows:
         return
 
-    (
-        batch_df.write
-        .format("jdbc")
-        .option(
-            "url",
-            "jdbc:postgresql://localhost:5436/shopstream?stringtype=unspecified"
-        )
-        .option("dbtable", "processed_orders")
-        .option("user", "shopstream")
-        .option("password", "shopstream_dev")
-        .option("driver", "org.postgresql.Driver")
-        .mode("append")
-        .save()
+    conn = psycopg2.connect(
+        host="localhost",
+        port=5436,
+        database="shopstream",
+        user="shopstream",
+        password="shopstream_dev"
     )
 
-    print(f"Batch {batch_id} written to PostgreSQL")
+    try:
+        with conn:
+            with conn.cursor() as cursor:
+                execute_values(
+                    cursor,
+                    """
+                    INSERT INTO processed_orders (
+                        event_id,
+                        event_type,
+                        event_time,
+                        order_id,
+                        customer_id,
+                        product_id,
+                        quantity,
+                        unit_price,
+                        total_amount,
+                        currency
+                    )
+                    VALUES %s
+                    ON CONFLICT (event_id) DO NOTHING;
+                    """,
+                    rows,
+                    template="""
+                    (
+                        %s::uuid,
+                        %s,
+                        %s::timestamptz,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s::numeric,
+                        %s::numeric,
+                        %s
+                    )
+                    """
+                )
 
+                inserted_count = cursor.rowcount
+
+        print(
+            f"Batch {batch_id}: "
+            f"{len(rows)} events received, "
+            f"{inserted_count} new events inserted."
+        )
+    finally:
+        conn.close()
 
 # 1. Store processed orders in PostgreSQL
 orders_query = (
@@ -203,11 +269,11 @@ orders_query = (
 # 2. Store 5-minute analytics in PostgreSQL
 metrics_query = (
     order_metrics.writeStream
-    .outputMode("update")
+    .outputMode("append")
     .foreachBatch(write_metrics_to_postgres)
     .option(
         "checkpointLocation",
-        "checkpoints/order-metrics-5m"
+        "checkpoints/order-metrics-dump"
     )
     .trigger(processingTime="5 seconds")
     .start()
